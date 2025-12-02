@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    
+    <!-- iOS Web App 設定 -->
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="棒球大聯盟">
+    <!-- Android/Chrome 設定 -->
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#333">
+
+    <title>紙上棒球大聯盟 Pro</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #333;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            width: 100vw;
+            font-family: 'Press Start 2P', cursive;
+            color: #333;
+            overflow: hidden;
+            touch-action: none; /* 禁止預設觸控行為 */
+            -webkit-user-select: none; /* 禁止選取文字 */
+            user-select: none;
+        }
+
+        #gameContainer {
+            position: relative;
+            box-shadow: 0 0 30px rgba(0,0,0,0.5);
+            border: 8px solid #f0f0f0;
+            border-radius: 4px;
+            background-color: #fdfdfd;
+            /* 預設隱藏，等待 JS 計算縮放後顯示，避免閃爍 */
+            visibility: hidden; 
+        }
+
+        canvas {
+            display: block;
+            image-rendering: pixelated; /* 保持像素風格清晰 */
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+
+        .score-board {
+            font-size: 20px;
+            color: #fff;
+            text-shadow: 2px 2px 0px #000;
+            display: flex;
+            justify-content: space-between;
+            width: 100%;
+        }
+
+        .instructions {
+            text-align: center;
+            font-size: 12px;
+            color: #fff;
+            text-shadow: 1px 1px 0 #000;
+            margin-bottom: 10px;
+            animation: blink 2s infinite;
+        }
+
+        @keyframes blink {
+            0% { opacity: 0.5; }
+            50% { opacity: 1; }
+            100% { opacity: 0.5; }
+        }
+
+        #message-overlay {
+            position: absolute;
+            top: 30%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 40px;
+            font-weight: bold;
+            color: #ffeb3b;
+            text-shadow: 4px 4px 0 #d32f2f;
+            display: none;
+            text-align: center;
+            z-index: 10;
+            white-space: nowrap;
+        }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <!-- 設定內部解析度為 600x400，顯示大小由 CSS/JS 控制 -->
+    <canvas id="gameCanvas" width="600" height="400"></canvas>
+    <div id="ui-layer">
+        <div class="score-board">
+            <div>SCORE: <span id="scoreVal">0</span></div>
+            <div>OUT: <span id="outVal">0</span></div>
+        </div>
+        <div class="instructions" id="startMsg">按空白鍵 或 點擊畫面 來揮棒！</div>
+    </div>
+    <div id="message-overlay"></div>
+</div>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('scoreVal');
+    const outEl = document.getElementById('outVal');
+    const msgOverlay = document.getElementById('message-overlay');
+    const startMsg = document.getElementById('startMsg');
+    const gameContainer = document.getElementById('gameContainer');
+
+    // --- 響應式縮放邏輯 (新增) ---
+    function resizeGame() {
+        const windowWidth = window.innerWidth;
+        const windowHeight = window.innerHeight;
+        const gameRatio = 600 / 400; // 原始寬高比
+        const windowRatio = windowWidth / windowHeight;
+
+        let scale;
+        if (windowRatio < gameRatio) {
+            // 螢幕比較窄 (例如直式手機)，以寬度為基準
+            scale = (windowWidth - 20) / 600; // 留一點邊距
+        } else {
+            // 螢幕比較寬 (例如橫式或電腦)，以高度為基準
+            scale = (windowHeight - 20) / 400;
+        }
+
+        // 限制最大縮放，避免在大螢幕上像素過於模糊
+        // scale = Math.min(scale, 2.5); 
+
+        gameContainer.style.transform = `scale(${scale})`;
+        gameContainer.style.transformOrigin = 'center center';
+        gameContainer.style.visibility = 'visible';
+        
+        // 修正：如果使用 scale，容器本身佔用的空間不會改變，可能會導致捲軸
+        // 我們可以絕對定位來居中
+        // 但為了簡單，這裡保持 flex 居中，scale 視覺縮放即可
+    }
+
+    // 監聽視窗變化
+    window.addEventListener('resize', resizeGame);
+    // 初始呼叫
+    resizeGame();
+
+    // 遊戲狀態
+    let gameState = 'ready';
+    let score = 0;
+    let outs = 0;
+    let bases = [false, false, false]; 
+
+    // 音效
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    
+    function playSound(type) {
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const oscillator = audioCtx.createOscillator();
+        const gainNode = audioCtx.createGain();
+        oscillator.connect(gainNode);
+        gainNode.connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+
+        if (type === 'hit') {
+            oscillator.type = 'square';
+            oscillator.frequency.setValueAtTime(600, now);
+            oscillator.frequency.exponentialRampToValueAtTime(1200, now + 0.1);
+            gainNode.gain.setValueAtTime(0.1, now);
+            gainNode.gain.linearRampToValueAtTime(0, now + 0.1);
+            oscillator.start();
+            oscillator.stop(now + 0.1);
+        } else if (type === 'homerun') {
+            oscillator.type = 'triangle';
+            oscillator.frequency.setValueAtTime(400, now);
+            oscillator.frequency.linearRampToValueAtTime(800, now + 0.2);
+            oscillator.frequency.linearRampToValueAtTime(600, now + 0.4);
+            oscillator.frequency.linearRampToValueAtTime(1200, now + 0.6);
+            gainNode.gain.setValueAtTime(0.2, now);
+            gainNode.gain.linearRampToValueAtTime(0, now + 0.8);
+            oscillator.start();
+            oscillator.stop(now + 0.8);
+        } else if (type === 'out') {
+            oscillator.type = 'sawtooth';
+            oscillator.frequency.setValueAtTime(150, now);
+            oscillator.frequency.linearRampToValueAtTime(80, now + 0.3);
+            gainNode.gain.setValueAtTime(0.1, now);
+            gainNode.gain.linearRampToValueAtTime(0, now + 0.3);
+            oscillator.start();
+            oscillator.stop(now + 0.3);
+        } else if (type === 'score') {
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(1000, now);
+            oscillator.frequency.setValueAtTime(1500, now + 0.1);
+            gainNode.gain.setValueAtTime(0.1, now);
+            gainNode.gain.linearRampToValueAtTime(0, now + 0.2);
+            oscillator.start();
+            oscillator.stop(now + 0.2);
+        }
+    }
+
+    // --- 角色位置調整 ---
+    // 投手在左，打者在右
+    const pitcher = {
+        x: 100, // 左側
+        y: 220,
+        width: 30,
+        height: 50,
+        color: '#388E3C', // 綠色
+        throwTimer: 0
+    };
+
+    const batter = {
+        x: 480, // 右側 (原本是100)
+        y: 220,
+        width: 30,
+        height: 50,
+        color: '#1976D2', // 藍色
+        isSwinging: false,
+        swingTimer: 0
+    };
+
+    let ball = {
+        x: -100,
+        y: -100,
+        radius: 7,
+        vx: 0,
+        vy: 0,
+        active: false,
+        hit: false
+    };
+
+    let particles = [];
+
+    function advanceRunners(hitBases) {
+        let runsScored = 0;
+        let newBases = [false, false, false];
+
+        for (let i = 2; i >= 0; i--) {
+            if (bases[i]) {
+                let targetBase = i + hitBases;
+                if (targetBase >= 3) {
+                    runsScored++;
+                    createParticles(500, 350, '#FFD700'); 
+                } else {
+                    newBases[targetBase] = true;
+                }
+            }
+        }
+
+        if (hitBases === 4) {
+            runsScored++; 
+        } else {
+            newBases[hitBases - 1] = true; 
+        }
+
+        if (runsScored > 0) {
+            score += runsScored;
+            scoreEl.innerText = score;
+            setTimeout(() => playSound('score'), 200);
+        }
+        
+        bases = newBases;
+    }
+
+    function createParticles(x, y, color = null) {
+        for(let i=0; i<12; i++) {
+            particles.push({
+                x: x,
+                y: y,
+                vx: (Math.random() - 0.5) * 12,
+                vy: (Math.random() - 0.5) * 12,
+                life: 1.0,
+                color: color || (Math.random() > 0.5 ? '#FFFFFF' : '#FF5252')
+            });
+        }
+    }
+
+    function drawBackground() {
+        // 1. 全場草地
+        ctx.fillStyle = '#4CAF50'; 
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        
+        // 草地紋理
+        ctx.fillStyle = 'rgba(0,0,0,0.05)';
+        for(let i=0; i<canvas.height; i+=40) {
+            ctx.fillRect(0, i, canvas.width, 20);
+        }
+
+        // 2. 紅土路徑 (橫向，連結投手與本壘)
+        ctx.fillStyle = '#A1887F';
+        ctx.strokeStyle = '#8D6E63';
+        ctx.lineWidth = 4;
+        
+        // 投手丘 (左)
+        ctx.beginPath();
+        ctx.arc(115, 270, 40, 0, Math.PI*2);
+        ctx.fill();
+        ctx.stroke();
+
+        // 本壘紅土區 (右)
+        ctx.beginPath();
+        ctx.arc(500, 270, 50, 0, Math.PI*2);
+        ctx.fill();
+        ctx.stroke();
+
+        // 中間連線 (Pitcher path)
+        ctx.beginPath();
+        ctx.rect(115, 250, 385, 40);
+        ctx.fill();
+        // 不畫邊框讓它看起來像自然踩出來的路
+
+        // 3. 壘包指示器 (畫在右上角比較清楚，因為這是側面視角)
+        // 畫一個小小的鑽石圖示代表球場狀態
+        const hudX = 520;
+        const hudY = 60;
+        const hudSize = 15;
+        
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#fff';
+        
+        // 二壘
+        ctx.fillStyle = bases[1] ? '#FFEB3B' : 'rgba(255,255,255,0.3)';
+        ctx.beginPath(); ctx.moveTo(hudX, hudY-hudSize); ctx.lineTo(hudX+hudSize, hudY); ctx.lineTo(hudX, hudY+hudSize); ctx.lineTo(hudX-hudSize, hudY); ctx.fill(); ctx.stroke();
+        
+        // 一壘 (右)
+        ctx.fillStyle = bases[0] ? '#FFEB3B' : 'rgba(255,255,255,0.3)';
+        ctx.beginPath(); ctx.moveTo(hudX+hudSize, hudY); ctx.lineTo(hudX+hudSize*2, hudY+hudSize); ctx.lineTo(hudX+hudSize, hudY+hudSize*2); ctx.lineTo(hudX, hudY+hudSize); ctx.fill(); ctx.stroke();
+
+        // 三壘 (左)
+        ctx.fillStyle = bases[2] ? '#FFEB3B' : 'rgba(255,255,255,0.3)';
+        ctx.beginPath(); ctx.moveTo(hudX-hudSize, hudY); ctx.lineTo(hudX, hudY+hudSize); ctx.lineTo(hudX-hudSize, hudY+hudSize*2); ctx.lineTo(hudX-hudSize*2, hudY+hudSize); ctx.fill(); ctx.stroke();
+
+        // 4. 本壘板 (在打者腳下)
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        // 稍微變形符合透視
+        ctx.moveTo(480, 270);
+        ctx.lineTo(495, 260);
+        ctx.lineTo(510, 270);
+        ctx.lineTo(510, 280);
+        ctx.lineTo(480, 280);
+        ctx.fill();
+    }
+
+    // 畫投手 (左邊，面向右)
+    function drawPitcher(x, y) {
+        ctx.save();
+        ctx.translate(x, y);
+
+        // 影子
+        ctx.fillStyle = 'rgba(0,0,0,0.3)';
+        ctx.beginPath(); ctx.ellipse(15, 45, 15, 6, 0, 0, Math.PI*2); ctx.fill();
+
+        // 腿
+        ctx.fillStyle = '#fff'; 
+        ctx.fillRect(5, 30, 8, 15);
+        ctx.fillRect(17, 30, 8, 15);
+
+        // 身體 (綠)
+        ctx.fillStyle = pitcher.color;
+        ctx.fillRect(2, 12, 26, 20);
+        
+        // 袖子
+        ctx.fillRect(20, 15, 10, 8); // 右手(投球手)
+        ctx.fillRect(-2, 15, 8, 8); // 左手(手套手)
+
+        // 手套
+        ctx.fillStyle = '#795548';
+        ctx.beginPath(); ctx.arc(0, 20, 6, 0, Math.PI*2); ctx.fill();
+
+        // 頭
+        ctx.fillStyle = '#FFCC80'; 
+        ctx.fillRect(6, -2, 18, 16);
+
+        // 帽子 (帽簷朝右)
+        ctx.fillStyle = pitcher.color;
+        ctx.fillRect(6, -6, 18, 6); 
+        ctx.fillRect(16, -2, 10, 3); // 朝右
+
+        // 眼睛 (朝右)
+        ctx.fillStyle = '#000';
+        ctx.fillRect(18, 2, 2, 2);
+
+        // 投球動畫手 (簡單)
+        if (pitcher.throwTimer > 80) {
+            // 舉手
+            ctx.fillStyle = '#FFCC80';
+            ctx.fillRect(28, 10, 8, 8);
+        } else {
+            // 放下
+            ctx.fillStyle = '#FFCC80';
+            ctx.fillRect(28, 20, 8, 8);
+        }
+
+        ctx.restore();
+    }
+
+    // 畫打者 (右邊，面向左)
+    function drawBatter(x, y) {
+        ctx.save();
+        ctx.translate(x, y);
+        // 因為要面向左邊，我們水平翻轉整個座標系，但要注意 x 的位移
+        // 比較簡單的方法是直接畫面向左的圖
+
+        // 影子
+        ctx.fillStyle = 'rgba(0,0,0,0.3)';
+        ctx.beginPath(); ctx.ellipse(15, 45, 15, 6, 0, 0, Math.PI*2); ctx.fill();
+
+        // 腿 (準備動作時，左腳會抬起)
+        ctx.fillStyle = '#fff';
+        let legOffset = 0;
+        if (batter.isSwinging && batter.swingTimer < 3) {
+             legOffset = -5; // 踏步
+        }
+        ctx.fillRect(5 + legOffset, 30, 8, 15); // 左腳(前腳)
+        ctx.fillRect(17, 30, 8, 15); // 右腳(後腳)
+
+        // 身體 (藍)
+        ctx.fillStyle = batter.color;
+        ctx.fillRect(2, 12, 26, 20);
+
+        // 頭
+        ctx.fillStyle = '#FFCC80'; 
+        ctx.fillRect(6, -2, 18, 16);
+
+        // 帽子 (帽簷朝左)
+        ctx.fillStyle = batter.color;
+        ctx.fillRect(6, -6, 18, 6);
+        ctx.fillRect(0, -2, 10, 3); // 朝左
+
+        // 眼睛 (朝左)
+        ctx.fillStyle = '#000';
+        ctx.fillRect(8, 2, 2, 2);
+
+        // --- 真實揮棒動畫邏輯 ---
+        ctx.save();
+        // 旋轉中心設在肩膀附近
+        ctx.translate(20, 18); 
+
+        let angle;
+        // 注意：因為是面向左，角度計算要反過來思考，或者用鏡像
+        
+        if (!batter.isSwinging) {
+            // 準備動作 (Stance)
+            // 棒子舉在腦後 (右上方)
+            // 0度是水平向右，-90是向上，-180是向左
+            // 我們希望棒子朝向右上方 (背後)
+            angle = -60 * Math.PI / 180; 
+            
+            // 呼吸律動
+            angle += Math.sin(Date.now() / 300) * 0.05;
+            
+            // 手的位置
+            ctx.fillStyle = '#FFCC80';
+            ctx.fillRect(-4, -4, 8, 8); 
+        } else {
+            // 揮棒 (Swing)
+            // 從右後方(-60) 揮到 左前方 (-220)
+            // 讓它經過前方(左邊)
+            const progress = batter.swingTimer / 8; 
+            // 貝茲曲線加速
+            const ease = progress * (2 - progress); 
+            
+            const startAngle = -60 * Math.PI / 180;
+            const endAngle = -240 * Math.PI / 180; // 揮到身體左下方
+            angle = startAngle + (endAngle - startAngle) * ease;
+        }
+
+        ctx.rotate(angle);
+
+        // 畫球棒
+        ctx.fillStyle = '#D2B48C';
+        ctx.strokeStyle = '#5D4037';
+        ctx.lineWidth = 1;
+        
+        // 棒身 (往上長)
+        ctx.beginPath();
+        // 握把
+        ctx.rect(-2, -10, 4, 10);
+        // 棒頭
+        ctx.rect(-3, -45, 6, 35);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.restore();
+        ctx.restore();
+    }
+
+    function update() {
+        if (gameState !== 'playing') return;
+
+        // 投手投球 (從左往右)
+        if (!ball.active && !ball.hit) {
+            pitcher.throwTimer++;
+            if (pitcher.throwTimer > 90) { 
+                ball.active = true;
+                ball.x = pitcher.x + 30; // 從投手位置發出
+                ball.y = pitcher.y + 15;
+                // 速度改為正值 (向右)
+                let speed = 4.5 + Math.min(score * 0.15, 6); 
+                ball.vx = speed; 
+                ball.vy = 0;
+                pitcher.throwTimer = 0;
+            }
+        }
+
+        // 球移動
+        if (ball.active) {
+            ball.x += ball.vx;
+            
+            // 出界判定 (超過右邊界)
+            if (ball.x > canvas.width) {
+                ball.active = false;
+                outs++;
+                outEl.innerText = outs;
+                playSound('out');
+                showMessage("STRIKE!", 800, '#F44336');
+                
+                if (outs >= 3) {
+                    gameOver();
+                }
+            }
+        } else if (ball.hit) {
+            ball.x += ball.vx;
+            ball.y += ball.vy;
+            ball.vy += 0.2; 
+
+            if (ball.x < -50 || ball.x > canvas.width + 50 || ball.y < -50 || ball.y > canvas.height + 50) {
+                ball.hit = false;
+            }
+        }
+
+        // 揮棒判定
+        if (batter.isSwinging) {
+            batter.swingTimer++;
+            if (batter.swingTimer > 8) {
+                batter.isSwinging = false;
+            }
+            
+            // 碰撞判定 (修正為右側打者)
+            // 當球接近 batter.x (480) 附近
+            if (ball.active && batter.swingTimer >= 2 && batter.swingTimer <= 6) {
+                // 球的位置 與 打者甜蜜點 的距離
+                // 打者在 480，甜蜜點大約在 480 - 10 (前方)
+                let dist = Math.abs(ball.x - (batter.x));
+                
+                if (dist < 40) { // 打到了
+                    ball.active = false;
+                    ball.hit = true;
+                    
+                    // 擊球反饋 (打向左邊)
+                    if (dist < 10) {
+                        // Perfect (Home Run)
+                        ball.vx = -15; // 往左快速飛
+                        ball.vy = -10;
+                        showMessage("HOME RUN!!", 2000, '#FFD700');
+                        playSound('homerun');
+                        createParticles(ball.x, ball.y, '#FFD700');
+                        advanceRunners(4); 
+                    } else if (dist < 20) {
+                        // Great
+                        if(Math.random() > 0.8) {
+                             ball.vx = -12;
+                             ball.vy = -6;
+                             showMessage("3 BASE HIT!", 1500, '#00BCD4');
+                             advanceRunners(3);
+                        } else {
+                             ball.vx = -10;
+                             ball.vy = -5;
+                             showMessage("2 BASE HIT!", 1200, '#4CAF50');
+                             advanceRunners(2);
+                        }
+                        playSound('hit');
+                        createParticles(ball.x, ball.y);
+                    } else {
+                        // Good
+                        ball.vx = -(6 + Math.random() * 2);
+                        ball.vy = -2 - Math.random() * 2;
+                        showMessage("HIT!", 800, '#fff');
+                        playSound('hit');
+                        createParticles(ball.x, ball.y);
+                        advanceRunners(1);
+                    }
+                }
+            }
+        }
+
+        for(let i=particles.length-1; i>=0; i--) {
+            let p = particles[i];
+            p.x += p.vx;
+            p.y += p.vy;
+            p.life -= 0.05;
+            if(p.life <= 0) particles.splice(i, 1);
+        }
+    }
+
+    function showMessage(text, duration, color) {
+        msgOverlay.innerText = text;
+        msgOverlay.style.color = color;
+        msgOverlay.style.display = 'block';
+        if(msgOverlay.timer) clearTimeout(msgOverlay.timer);
+        msgOverlay.timer = setTimeout(() => {
+            msgOverlay.style.display = 'none';
+        }, duration);
+    }
+
+    function gameOver() {
+        gameState = 'gameover';
+        showMessage("GAME OVER", 3000, '#fff');
+        startMsg.innerText = "點擊畫面重新開始";
+        startMsg.style.display = 'block';
+    }
+
+    function resetGame() {
+        score = 0;
+        outs = 0;
+        bases = [false, false, false];
+        scoreEl.innerText = 0;
+        outEl.innerText = 0;
+        ball.active = false;
+        ball.hit = false;
+        pitcher.throwTimer = 0;
+        gameState = 'playing';
+        startMsg.style.display = 'none';
+        msgOverlay.style.display = 'none';
+    }
+
+    function draw() {
+        drawBackground();
+        drawPitcher(pitcher.x, pitcher.y);
+        drawBatter(batter.x, batter.y);
+        
+        if (ball.active || ball.hit) {
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+            ctx.fillStyle = '#fff';
+            ctx.fill();
+            ctx.strokeStyle = '#333';
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, ball.radius-2, 0, Math.PI * 2);
+            ctx.strokeStyle = '#D32F2F';
+            ctx.stroke();
+        }
+
+        for(let p of particles) {
+            ctx.fillStyle = p.color;
+            ctx.globalAlpha = p.life;
+            ctx.fillRect(p.x, p.y, 5, 5);
+            ctx.globalAlpha = 1.0;
+        }
+
+        requestAnimationFrame(draw);
+    }
+
+    setInterval(update, 1000/60);
+    draw();
+
+    function handleInput() {
+        if (gameState === 'ready' || gameState === 'gameover') {
+            resetGame();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        } else if (gameState === 'playing') {
+            if (!batter.isSwinging) {
+                batter.isSwinging = true;
+                batter.swingTimer = 0;
+            }
+        }
+    }
+
+    window.addEventListener('keydown', (e) => {
+        if (e.code === 'Space') {
+            e.preventDefault();
+            handleInput();
+        }
+    });
+    window.addEventListener('mousedown', handleInput);
+    window.addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        handleInput();
+    }, {passive: false});
+
+</script>
+</body>
+</html>
